@@ -21,11 +21,14 @@
 package com.sevtinge.hyperceiler.libhook.rules.securitycenter.battery
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
+import android.content.DialogInterface
 import android.content.res.Resources
 import android.os.BatteryManager
 import android.os.Bundle
 import android.os.Message
+import android.widget.Toast
 import com.sevtinge.hyperceiler.common.log.XposedLog
 import com.sevtinge.hyperceiler.libhook.R
 import com.sevtinge.hyperceiler.libhook.base.BaseHook
@@ -93,7 +96,7 @@ object MoreBatteryInfoNew : BaseHook() {
     private const val CHARGE_PROTECT_FRAGMENT_CLASS =
         "com.miui.powercenter.nightcharge.ChargeProtectFragment"
     private const val CHARGE_PROTECT_HANDLER_CLASS =
-        $$"com.miui.powercenter.nightcharge.ChargeProtectFragment$d"
+        "com.miui.powercenter.nightcharge.ChargeProtectFragment\$d"
     private const val BATTERY_HEALTH_KEY = "reference_battery_health"
     private const val CURRENT_TEMP_KEY = "reference_current_temp"
     private const val TODAY_CHARGE_KEY = "reference_toady_charge_time"
@@ -102,6 +105,12 @@ object MoreBatteryInfoNew : BaseHook() {
     private const val FIRST_USE_DATE_KEY = "reference_first_use_date"
     private const val DESIGN_CAPACITY_KEY = "reference_battery_design_capacity"
     private const val FULL_CAPACITY_KEY = "reference_battery_full_capacity"
+    private const val DAYS_TO_FULL_CHARGE_KEY = "reference_days_to_full_charge"
+    private const val BATTERY_PROTECT_MODE_KEY = "security_pc_secure_protect_mode_key"
+    private const val BATTERY_LAST_FULLY_CHARGE_TIME_KEY = "pc_security_center_last_fully_charge_time"
+    private const val PROTECT_MODE_ALWAYS = 2
+    private const val FULL_CHARGE_CYCLE_MS = 2592000000L
+    private const val ONE_DAY_MS = 86400000L
     private const val CAPACITY_EMPTY_TEXT = "--"
     private const val BATTERY_DATE_FORMAT = "yyyyMMdd"
     private const val BATTERY_PROPERTY_MANUFACTURING_DATE = 7
@@ -134,7 +143,8 @@ object MoreBatteryInfoNew : BaseHook() {
         PRODUCTION_DATE_KEY,
         FIRST_USE_DATE_KEY,
         DESIGN_CAPACITY_KEY,
-        FULL_CAPACITY_KEY
+        FULL_CAPACITY_KEY,
+        DAYS_TO_FULL_CHARGE_KEY
     )
 
     private var batteryInfoCategory: Any? = null
@@ -142,8 +152,11 @@ object MoreBatteryInfoNew : BaseHook() {
     private var firstUseDatePreference: Any? = null
     private var designCapacityPreference: Any? = null
     private var fullCapacityPreference: Any? = null
+    private var daysToFullChargePreference: Any? = null
     @SuppressLint("StaticFieldLeak")
     private var batteryContext: Context? = null
+    @SuppressLint("StaticFieldLeak")
+    private var batteryFragment: Any? = null
 
     override fun init() {
         hookPreferenceRemoval()
@@ -178,6 +191,7 @@ object MoreBatteryInfoNew : BaseHook() {
 
     private fun hookChargeProtectFragment() {
         val fragmentClass = findClassIfExists(CHARGE_PROTECT_FRAGMENT_CLASS) ?: return
+        val preferenceClass = findClassIfExists("androidx.preference.Preference")
 
         runCatching {
             fragmentClass.interceptHookMethod("onCreatePreferences", Bundle::class.java, String::class.java) { chain ->
@@ -190,6 +204,46 @@ object MoreBatteryInfoNew : BaseHook() {
         }.onFailure {
             XposedLog.e(TAG,
                 packageName, "Failed to hook $CHARGE_PROTECT_FRAGMENT_CLASS#onCreatePreferences", it)
+        }
+
+        if (preferenceClass != null) {
+            runCatching {
+                fragmentClass.interceptHookMethod("onPreferenceChange", preferenceClass, Any::class.java) { chain ->
+                    val result = chain.proceed()
+                    refreshDynamicBatteryRows()
+                    result
+                }
+            }.onFailure {
+                XposedLog.e(TAG, packageName, "Failed to hook $CHARGE_PROTECT_FRAGMENT_CLASS#onPreferenceChange", it)
+            }
+
+            runCatching {
+                fragmentClass.interceptHookMethod("onPreferenceClick", preferenceClass) { chain ->
+                    val pref = chain.getArg(0)
+                    val key = runCatching { pref?.callMethod("getKey") as? String }.getOrNull()
+                    if (key == DAYS_TO_FULL_CHARGE_KEY) {
+                        showScheduleFullChargeDialog(chain.thisObject)
+                        return@interceptHookMethod true
+                    }
+                    chain.proceed()
+                }
+            }.onFailure {
+                XposedLog.e(TAG, packageName, "Failed to hook $CHARGE_PROTECT_FRAGMENT_CLASS#onPreferenceClick", it)
+            }
+
+            runCatching {
+                fragmentClass.interceptHookMethod("onPreferenceTreeClick", preferenceClass) { chain ->
+                    val pref = chain.getArg(0)
+                    val key = runCatching { pref?.callMethod("getKey") as? String }.getOrNull()
+                    if (key == DAYS_TO_FULL_CHARGE_KEY) {
+                        showScheduleFullChargeDialog(chain.thisObject)
+                        return@interceptHookMethod true
+                    }
+                    chain.proceed()
+                }
+            }.onFailure {
+                XposedLog.e(TAG, packageName, "Failed to hook $CHARGE_PROTECT_FRAGMENT_CLASS#onPreferenceTreeClick", it)
+            }
         }
     }
 
@@ -225,6 +279,7 @@ object MoreBatteryInfoNew : BaseHook() {
             return
         }
 
+        batteryFragment = fragment
         batteryContext = runCatching {
             fragment.callMethod("getContext") as? Context
         }.getOrNull() ?: runCatching {
@@ -241,6 +296,7 @@ object MoreBatteryInfoNew : BaseHook() {
         firstUseDatePreference = findPreferenceByKey(FIRST_USE_DATE_KEY)
         designCapacityPreference = findPreferenceByKey(DESIGN_CAPACITY_KEY)
         fullCapacityPreference = findPreferenceByKey(FULL_CAPACITY_KEY)
+        daysToFullChargePreference = findPreferenceByKey(DAYS_TO_FULL_CHARGE_KEY)
     }
 
     private fun ensureDynamicBatteryPreferences(modRes: Resources) {
@@ -248,12 +304,14 @@ object MoreBatteryInfoNew : BaseHook() {
         val context = batteryContext ?: return
         val needDesignCapacity = designCapacityPreference == null
         val needFullCapacity = fullCapacityPreference == null
+        val needDaysToFullCharge = daysToFullChargePreference == null
 
-        if (!needDesignCapacity && !needFullCapacity) {
+        if (!needDesignCapacity && !needFullCapacity && !needDaysToFullCharge) {
             return
         }
 
         val nextOrder = resolveNextPreferenceOrder(category)
+        var currentOrder = nextOrder
 
         if (needDesignCapacity) {
             designCapacityPreference = ensureTextPreference(
@@ -261,7 +319,8 @@ object MoreBatteryInfoNew : BaseHook() {
                 context,
                 DESIGN_CAPACITY_KEY,
                 modRes.getString(R.string.security_center_battery_design_capacity),
-                nextOrder
+                currentOrder++,
+                isClickable = false
             )
         }
         if (needFullCapacity) {
@@ -270,7 +329,18 @@ object MoreBatteryInfoNew : BaseHook() {
                 context,
                 FULL_CAPACITY_KEY,
                 modRes.getString(R.string.security_center_battery_full_capacity),
-                nextOrder + 1
+                currentOrder++,
+                isClickable = false
+            )
+        }
+        if (needDaysToFullCharge) {
+            daysToFullChargePreference = ensureTextPreference(
+                category,
+                context,
+                DAYS_TO_FULL_CHARGE_KEY,
+                modRes.getString(R.string.security_center_battery_days_to_full_charge),
+                currentOrder,
+                isClickable = true
             )
         }
     }
@@ -318,6 +388,10 @@ object MoreBatteryInfoNew : BaseHook() {
                 FULL_CAPACITY_PATHS
             )
         )
+
+        val isAlwaysProtect = isAlwaysProtectMode(context)
+        val daysText = if (isAlwaysProtect) resolveDaysToFullChargeText(context, modRes) else null
+        updateDatePreference(daysToFullChargePreference, daysText)
     }
 
     private fun ensureTextPreference(
@@ -325,7 +399,8 @@ object MoreBatteryInfoNew : BaseHook() {
         context: Context,
         key: String,
         title: String,
-        order: Int
+        order: Int,
+        isClickable: Boolean = false
     ): Any? {
         val textPreferenceClass =
             findClassIfExists("miuix.preference.TextPreference") ?: return null
@@ -346,8 +421,16 @@ object MoreBatteryInfoNew : BaseHook() {
 
         runCatching { resolvedTextPreference.callMethod("setKey", key) }
         runCatching { resolvedTextPreference.callMethod("setTitle", title) }
-        runCatching { resolvedTextPreference.callMethod("setClickable", false) }
-        runCatching { resolvedTextPreference.callMethod("setTouchAnimationEnable", false) }
+        runCatching { resolvedTextPreference.callMethod("setClickable", isClickable) }
+        runCatching { resolvedTextPreference.callMethod("setSelectable", isClickable) }
+        runCatching { resolvedTextPreference.callMethod("setTouchAnimationEnable", isClickable) }
+        if (isClickable) {
+            runCatching { resolvedTextPreference.callMethod("setShowRightArrow", true) }
+            val fragment = batteryFragment
+            if (fragment != null) {
+                runCatching { resolvedTextPreference.callMethod("setOnPreferenceClickListener", fragment) }
+            }
+        }
         runCatching { resolvedTextPreference.callMethod("setOrder", order) }
 
         runCatching {
@@ -547,13 +630,162 @@ object MoreBatteryInfoNew : BaseHook() {
         }.getOrNull()
     }
 
+    private fun isAlwaysProtectMode(context: Context): Boolean {
+        val mode = runCatching {
+            android.provider.Settings.Secure.getInt(
+                context.contentResolver,
+                BATTERY_PROTECT_MODE_KEY,
+                0
+            )
+        }.getOrDefault(0)
+        return mode == PROTECT_MODE_ALWAYS
+    }
+
+    private fun isNextFullChargeScheduled(context: Context): Boolean {
+        val lastFullyChargeTime = runCatching {
+            android.provider.Settings.Secure.getLong(
+                context.contentResolver,
+                BATTERY_LAST_FULLY_CHARGE_TIME_KEY,
+                0L
+            )
+        }.getOrDefault(0L)
+
+        if (lastFullyChargeTime <= 0L) {
+            return true
+        }
+
+        val nextFullyChargeTime = lastFullyChargeTime + FULL_CHARGE_CYCLE_MS
+        val remainingMs = nextFullyChargeTime - System.currentTimeMillis()
+        return remainingMs <= 0L
+    }
+
+    private fun resolveDaysToFullChargeText(context: Context, modRes: Resources): String {
+        val lastFullyChargeTime = runCatching {
+            android.provider.Settings.Secure.getLong(
+                context.contentResolver,
+                BATTERY_LAST_FULLY_CHARGE_TIME_KEY,
+                0L
+            )
+        }.getOrDefault(0L)
+
+        if (lastFullyChargeTime <= 0L) {
+            return modRes.getString(R.string.security_center_battery_days_ready)
+        }
+
+        val nextFullyChargeTime = lastFullyChargeTime + FULL_CHARGE_CYCLE_MS
+        val remainingMs = nextFullyChargeTime - System.currentTimeMillis()
+
+        return if (remainingMs <= 0L) {
+            modRes.getString(R.string.security_center_battery_days_ready)
+        } else {
+            val days = remainingMs / ONE_DAY_MS
+            if (days > 0L) {
+                modRes.getString(R.string.security_center_battery_days_format, days)
+            } else {
+                modRes.getString(R.string.security_center_battery_days_less_than_one)
+            }
+        }
+    }
+
+    private fun showScheduleFullChargeDialog(fragment: Any?) {
+        val targetFragment = fragment ?: batteryFragment
+        val context = runCatching {
+            targetFragment?.callMethod("getContext") as? Context
+        }.getOrNull() ?: runCatching {
+            targetFragment?.callMethod("requireContext") as? Context
+        }.getOrNull() ?: batteryContext ?: return
+
+        val activity = runCatching {
+            targetFragment?.callMethod("getActivity") as? Activity
+        }.getOrNull() ?: runCatching {
+            targetFragment?.callMethod("requireActivity") as? Activity
+        }.getOrNull() ?: (context as? Activity) ?: return
+
+        val modRes = AppsTool.getModuleRes(context)
+        val isScheduled = isNextFullChargeScheduled(context)
+
+        val title = if (isScheduled) {
+            modRes.getString(R.string.security_center_battery_dialog_cancel_title)
+        } else {
+            modRes.getString(R.string.security_center_battery_dialog_schedule_title)
+        }
+
+        val message = if (isScheduled) {
+            modRes.getString(R.string.security_center_battery_dialog_cancel_message)
+        } else {
+            modRes.getString(R.string.security_center_battery_dialog_schedule_message)
+        }
+
+        val positiveBtnText = if (isScheduled) {
+            modRes.getString(R.string.security_center_battery_dialog_cancel_confirm)
+        } else {
+            modRes.getString(R.string.security_center_battery_dialog_schedule_confirm)
+        }
+
+        val negativeBtnText = modRes.getString(R.string.security_center_battery_dialog_dismiss)
+
+        val positiveClickListener = DialogInterface.OnClickListener { _, _ ->
+            if (isScheduled) {
+                android.provider.Settings.Secure.putLong(
+                    context.contentResolver,
+                    BATTERY_LAST_FULLY_CHARGE_TIME_KEY,
+                    System.currentTimeMillis()
+                )
+                Toast.makeText(
+                    context,
+                    modRes.getString(R.string.security_center_battery_toast_cancelled),
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                android.provider.Settings.Secure.putLong(
+                    context.contentResolver,
+                    BATTERY_LAST_FULLY_CHARGE_TIME_KEY,
+                    1L
+                )
+                Toast.makeText(
+                    context,
+                    modRes.getString(R.string.security_center_battery_toast_scheduled),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            refreshDynamicBatteryRows()
+        }
+
+        val miuixBuilderClass = findClassIfExists("miuix.appcompat.app.AlertDialog\$Builder")
+        if (miuixBuilderClass != null) {
+            val shown = runCatching {
+                val builder = miuixBuilderClass.getConstructor(Context::class.java).newInstance(activity)
+                builder.callMethod("setTitle", title as CharSequence)
+                builder.callMethod("setMessage", message as CharSequence)
+                builder.callMethod("setPositiveButton", positiveBtnText as CharSequence, positiveClickListener)
+                builder.callMethod("setNegativeButton", negativeBtnText as CharSequence, null as DialogInterface.OnClickListener?)
+                builder.callMethod("show")
+                true
+            }.getOrDefault(false)
+            if (shown) return
+        }
+
+        runCatching {
+            android.app.AlertDialog.Builder(activity)
+                .setTitle(title)
+                .setMessage(message)
+                .setPositiveButton(positiveBtnText, positiveClickListener)
+                .setNegativeButton(negativeBtnText, null)
+                .show()
+        }.onFailure {
+            XposedLog.e(TAG, packageName, "Failed to create AlertDialog", it)
+        }
+    }
+
     private fun clearCapturedPreferences() {
         batteryInfoCategory = null
         productionDatePreference = null
         firstUseDatePreference = null
         designCapacityPreference = null
         fullCapacityPreference = null
+        daysToFullChargePreference = null
         batteryContext = null
+        batteryFragment = null
     }
 
 }
