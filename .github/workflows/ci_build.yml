@@ -59,7 +59,7 @@ jobs:
           cache-overwrite-existing: true
 
       - name: Create Sign File
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/upstream')
         run: |
           touch signing.properties
           echo storePassword=${{ secrets.KEY_STORE_PASSWORD }} >> signing.properties
@@ -71,7 +71,7 @@ jobs:
           echo "GIT_TOKEN=${{ secrets.GIT_TOKEN }}" >> $GITHUB_ENV
 
       - name: Build with Gradle (Canary)
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/upstream')
         shell: bash
         run: |
           ./gradlew assembleCanary
@@ -86,13 +86,17 @@ jobs:
 
       - name: Find APKs
         run: |
-          if [ ${{ env.IS_DEBUG }} = true ]; then
-            APK_FILE=$(find app/build/outputs/apk/debug -name '*.apk')
+          if [ "${{ env.IS_DEBUG }}" = true ]; then
+            APK_FILE=$(find app/build/outputs/apk/debug -name '*.apk' -print -quit)
           else
-            APK_FILE=$(find app/build/outputs/apk/canary -name '*.apk')
+            APK_FILE=$(find app/build/outputs/apk/canary -name '*.apk' -print -quit)
+          fi
+          if [ -z "$APK_FILE" ]; then
+            echo "No APK found"
+            exit 1
           fi
           echo "APK_FILE=$APK_FILE" >> $GITHUB_ENV
-          echo "APK_FILE_NAME=$(basename $APK_FILE .apk)" >> $GITHUB_ENV
+          echo "APK_FILE_NAME=$(basename "$APK_FILE" .apk)" >> $GITHUB_ENV
 
       - name: Show APKs SHA256
         if: success()
@@ -100,8 +104,8 @@ jobs:
           echo "### Build Success" >> $GITHUB_STEP_SUMMARY
           echo "|Artifact|SHA256|" >> $GITHUB_STEP_SUMMARY
           echo "|:---:|:---|" >> $GITHUB_STEP_SUMMARY
-          APK_SHA256=($(shasum -a 256 ${{ env.APK_FILE }}))
-          if [ ${{ env.IS_DEBUG }} = true ]; then
+          APK_SHA256=($(shasum -a 256 "${{ env.APK_FILE }}"))
+          if [ "${{ env.IS_DEBUG }}" = true ]; then
             echo "|Debug|$APK_SHA256" >> $GITHUB_STEP_SUMMARY
           else
             echo "|Canary|$APK_SHA256" >> $GITHUB_STEP_SUMMARY
@@ -117,7 +121,7 @@ jobs:
   push_to_canary_group:
     if: |
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/main' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/upstream') &&
       github.ref_type != 'tag' &&
       !contains(github.event.head_commit.message, '[skp]') &&
       !contains(github.event.head_commit.message, 's#') &&
@@ -141,7 +145,12 @@ jobs:
 
       - name: Find Artifacts
         run: |
-          echo "APK_FILE_CANARY=$(find artifacts -name '*.apk')" >> $GITHUB_ENV
+          APK_FILE_CANARY=$(find artifacts -name '*.apk' -print -quit)
+          if [ -z "$APK_FILE_CANARY" ]; then
+            echo "No Canary APK artifact found"
+            exit 1
+          fi
+          echo "APK_FILE_CANARY=$APK_FILE_CANARY" >> $GITHUB_ENV
 
       - name: Build Commit Messages
         run: |
@@ -161,7 +170,6 @@ jobs:
 
           def parse_commit(commit):
               msg = commit.get("message", "").strip() or "(empty commit message)"
-
               authors = []
               seen_authors = set()
 
@@ -305,7 +313,6 @@ jobs:
               f.write(caption)
           EOF
 
-
       - name: Post to Canary Channel
         shell: bash
         env:
@@ -346,7 +353,12 @@ jobs:
 
       - name: Find Artifacts
         run: |
-          echo "APK_FILE_DEBUG=$(find artifacts -name '*.apk')" >> $GITHUB_ENV
+          APK_FILE_DEBUG=$(find artifacts -name '*.apk' -print -quit)
+          if [ -z "$APK_FILE_DEBUG" ]; then
+            echo "No Debug APK artifact found"
+            exit 1
+          fi
+          echo "APK_FILE_DEBUG=$APK_FILE_DEBUG" >> $GITHUB_ENV
 
       - name: Post to Debug Group
         shell: bash
